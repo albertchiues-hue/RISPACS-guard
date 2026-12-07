@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+ris_bridge/build/
+ris_bridge/build_installer/
+ris_bridge/release/
+ris_bridge/guard_settings.json
+*.exe
+*.zip
+*.log
+*.bak
+*.dmp
