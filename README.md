@@ -2,7 +2,7 @@
   <img src="ris_bridge/assets/icon128.png" width="84" alt="PACS-RIS Guard Logo" />
 </p>
 
-# PACS-RIS Guard (`v3.0.0`)
+# PACS-RIS Guard (`v3.1.0`)
 
 **INFINITT G3 PACS × Java 1.4.2 RIS 智慧防呆與防錯報守護工具**  
 Smart patient & accession-number mismatch guard for **INFINITT G3 PACS (`3.0.11.5`)** and legacy **Java 1.4.2 (`j2re1.4.2_19`) Swing RIS**.
@@ -18,6 +18,7 @@ Smart patient & accession-number mismatch guard for **INFINITT G3 PACS (`3.0.11.
   - 若在 PACS 與 RIS **病人不符（紅色）** 或 **檢查單號不在 PACS 可見視窗／可能看成舊片（黃色）** 時於報告框編輯文字，立即顯示無焦點干擾（`WS_EX_NOACTIVATE`）浮動警示條與可選警示音。
 - **等級二送出攔截 (`F2` / `F3`)**：在病人或檢查單號不符狀態下點擊或按下 `存檔(F2)` / `存檔發送(F3)`，會先於 Java RIS 內彈出預設「取消」的確認視窗（`暫存` 不攔截），確認放行後再執行原動作。
 - **Rad Soon 系統匣與控制面板**：支援淺色／深色主題、即時切換「檢查單號比對（防看成舊片）」、「F2/F3 送出攔截」、「警示音效」與 Windows 開機自動啟動。
+- **GitHub 自動檢查與一鍵更新**：啟動時於背景靜默檢查 GitHub Releases 最新版本，亦可隨時從控制面板或系統匣點擊「檢查更新」，透過 SHA-256 驗證後一鍵升級安裝。
 
 ---
 

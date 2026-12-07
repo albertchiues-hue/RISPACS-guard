@@ -25,13 +25,17 @@ from __future__ import annotations
 import argparse
 import ctypes
 from ctypes import wintypes
+import hashlib
 import json
 import os
 import queue
+import re
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -44,10 +48,169 @@ if SCRIPT_DIR not in sys.path:
 from read_g3_ports import G3PacsSession, PortInfo  # noqa: E402
 from ris_client import RisBridgeClient, RisBridgeError  # noqa: E402
 
-APP_VERSION = "v3.0"
+APP_VERSION = "v3.1.0"
 APP_TITLE = "PACS-RIS Guard"
+GITHUB_REPO = "albertchiues-hue/RISPACS-guard"
+GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_REG_NAME = "RadSoonPacsRisGuard"
+
+
+def parse_semver(tag: str) -> Tuple[int, ...]:
+    """Parse version tags like 'v3.1.0' or '3.10.2' into integer tuples for safe comparison."""
+    s = (tag or "").strip().lstrip("vV")
+    nums = [int(m) for m in re.findall(r"\d+", s)]
+    return tuple(nums) if nums else (0,)
+
+
+def check_for_update(
+    current_version: str = APP_VERSION,
+    api_url: str = GITHUB_API_LATEST,
+    timeout: float = 6.0,
+) -> Dict[str, Any]:
+    """Query GitHub Releases latest endpoint for a newer PACS-RIS Guard release."""
+    cur_norm = current_version if str(current_version).startswith(("v", "V")) else f"v{current_version}"
+    base: Dict[str, Any] = {
+        "ok": False,
+        "has_update": False,
+        "current_version": cur_norm,
+        "latest_version": "",
+        "download_url": "",
+        "asset_name": "",
+        "asset_size": 0,
+        "sha256": "",
+        "release_url": f"https://github.com/{GITHUB_REPO}/releases",
+        "notes": "",
+        "error": "",
+    }
+    try:
+        req = urllib.request.Request(
+            api_url,
+            headers={
+                "User-Agent": f"RadSoon-PacsRisGuard/{cur_norm}",
+                "Accept": "application/vnd.github+json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        base["error"] = f"GitHub API HTTP {exc.code}"
+        return base
+    except Exception as exc:
+        base["error"] = str(exc)
+        return base
+
+    tag = str(data.get("tag_name") or "").strip()
+    latest_norm = tag if tag.startswith(("v", "V")) else (f"v{tag}" if tag else "")
+    assets = data.get("assets") or []
+
+    chosen = None
+    for a in assets:
+        name = str(a.get("name") or "")
+        if name.lower().endswith("-setup.exe"):
+            chosen = a
+            break
+    if chosen is None:
+        for a in assets:
+            name = str(a.get("name") or "")
+            if name.lower().endswith(".exe"):
+                chosen = a
+                break
+
+    dl_url = str(chosen.get("browser_download_url") or "") if chosen else ""
+    asset_name = str(chosen.get("name") or "") if chosen else ""
+    asset_size = int(chosen.get("size") or 0) if chosen else 0
+    digest = str(chosen.get("digest") or "") if chosen else ""
+    sha256 = digest.split(":", 1)[1].strip() if digest.lower().startswith("sha256:") else ""
+
+    has_update = bool(tag) and (parse_semver(tag) > parse_semver(cur_norm))
+    return {
+        "ok": True,
+        "has_update": has_update,
+        "current_version": cur_norm,
+        "latest_version": latest_norm,
+        "download_url": dl_url,
+        "asset_name": asset_name,
+        "asset_size": asset_size,
+        "sha256": sha256,
+        "release_url": str(data.get("html_url") or base["release_url"]),
+        "notes": str(data.get("body") or ""),
+        "error": "",
+    }
+
+
+def download_and_verify_update(
+    download_url: str,
+    asset_name: str = "PacsRisGuard-Setup.exe",
+    expected_sha256: str = "",
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+    timeout: float = 30.0,
+) -> str:
+    """Download installer asset to %TEMP% and verify its SHA-256 digest if available."""
+    if not download_url:
+        raise ValueError("缺少安裝程式下載網址")
+    safe_name = os.path.basename(asset_name or "PacsRisGuard-Setup.exe") or "PacsRisGuard-Setup.exe"
+    upd_dir = os.path.join(tempfile.gettempdir(), "RadSoon-PacsRisGuard-Update")
+    os.makedirs(upd_dir, exist_ok=True)
+    dst_path = os.path.join(upd_dir, safe_name)
+
+    req = urllib.request.Request(
+        download_url,
+        headers={
+            "User-Agent": f"RadSoon-PacsRisGuard/{APP_VERSION}",
+            "Accept": "application/octet-stream",
+        },
+    )
+    h = hashlib.sha256()
+    downloaded = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        with open(dst_path, "wb") as f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                f.write(chunk)
+                h.update(chunk)
+                downloaded += len(chunk)
+                if progress_cb:
+                    progress_cb(downloaded, total)
+
+    actual_sha = h.hexdigest().lower()
+    exp = (expected_sha256 or "").strip().lower()
+    if exp and actual_sha != exp:
+        try:
+            os.remove(dst_path)
+        except OSError:
+            pass
+        raise ValueError("SHA-256 驗證失敗，已中止更新")
+    return dst_path
+
+
+def launch_installer_upgrade(installer_path: str) -> bool:
+    """Launch the downloaded Setup.exe in /upgrade mode with UAC elevation."""
+    if sys.platform != "win32":
+        return False
+    try:
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None,
+            "runas",
+            installer_path,
+            "/upgrade",
+            os.path.dirname(installer_path),
+            1,
+        )
+        if int(rc) > 32:
+            return True
+    except Exception:
+        pass
+    try:
+        import subprocess
+        subprocess.Popen([installer_path, "/upgrade"], cwd=os.path.dirname(installer_path))
+        return True
+    except Exception:
+        return False
 
 
 def _default_settings_file() -> str:
@@ -620,6 +783,7 @@ CMD_TOGGLE_ACCESSION = 1001
 CMD_TOGGLE_INTERCEPT = 1002
 CMD_TOGGLE_BEEP = 1003
 CMD_TOGGLE_THEME = 1004
+CMD_CHECK_UPDATE = 1005
 CMD_QUIT = 1009
 
 # Rad Soon color tokens for tray status dots
@@ -829,6 +993,9 @@ class Win32TrayIcon:
             _user32.AppendMenuW(hmenu, beep_flags, CMD_TOGGLE_BEEP, "警示音效")
             _user32.AppendMenuW(hmenu, dark_flags, CMD_TOGGLE_THEME, "深色主題")
             _user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            upd_ver = st.get("update_version")
+            upd_label = f"立即更新至 {upd_ver}..." if upd_ver else "檢查更新..."
+            _user32.AppendMenuW(hmenu, MF_STRING, CMD_CHECK_UPDATE, upd_label)
             _user32.AppendMenuW(hmenu, MF_STRING, CMD_QUIT, "結束 PACS-RIS 防呆")
 
             pt = wintypes.POINT()
@@ -855,6 +1022,8 @@ class Win32TrayIcon:
                 self.command_queue.put("toggle_beep")
             elif cmd == CMD_TOGGLE_THEME:
                 self.command_queue.put("toggle_theme")
+            elif cmd == CMD_CHECK_UPDATE:
+                self.command_queue.put("check_update")
             elif cmd == CMD_QUIT:
                 self.command_queue.put("quit")
         finally:
@@ -1178,10 +1347,13 @@ class RadPillButton:
     def widget(self) -> Any:
         return self.canvas
 
-    def set_text(self, text: str, icon_kind: Optional[str] = None) -> None:
+    def set_text(self, text: str, icon_kind: Optional[str] = None, variant: Optional[str] = None) -> None:
         self.text = text
         if icon_kind is not None:
             self.icon_kind = icon_kind
+        if variant is not None:
+            self.variant = variant
+        self.font = ("Microsoft JhengHei UI", -int(round(12 * self.scale)), "bold" if self.variant == "primary" else "normal")
         tmp = self.tk.Label(self.canvas.master, text=text, font=self.font)
         tw = tmp.winfo_reqwidth()
         tmp.destroy()
@@ -1660,16 +1832,16 @@ class RadSoonControlPanel:
         )
         self.btn_hide.widget().pack(side="left")
 
-        self.btn_test_bridge = RadPillButton(
+        self.btn_update = RadPillButton(
             self.footer,
-            text="重新連線測試",
-            command=self.app.manual_recheck_notice,
+            text="檢查更新",
+            command=self.app.on_update_button_click,
             variant="secondary",
             height_px=28,
             pad_x=12,
             scale=s,
         )
-        self.btn_test_bridge.widget().pack(side="left", padx=(int(round(6 * s)), 0))
+        self.btn_update.widget().pack(side="left", padx=(int(round(6 * s)), 0))
 
         self.btn_quit = RadPillButton(
             self.footer,
@@ -1767,7 +1939,7 @@ class RadSoonControlPanel:
 
         self.footer.config(bg=subtle)
         self.btn_hide.apply_theme(t, subtle)
-        self.btn_test_bridge.apply_theme(t, subtle)
+        self.btn_update.apply_theme(t, subtle)
         self.btn_quit.apply_theme(t, subtle)
 
         if self._last_state:
@@ -2004,10 +2176,13 @@ class GuardApp:
         self.old_agent_until = 0.0
         self._is_visible = True
         self._tray_queue: "queue.Queue[str]" = queue.Queue()
+        self._update_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
         self._state_lock = threading.Lock()
         self.tray: Optional[Win32TrayIcon] = None
         self.logs: List[Tuple[str, str]] = []
         self._last_alert_logged = False
+        self.available_update: Optional[Dict[str, Any]] = None
+        self._update_busy = False
 
         self.root = tk.Tk()
         self.root.title("PACS-RIS Guard HUD")
@@ -2067,6 +2242,9 @@ class GuardApp:
             self.tray.start()
             self._update_tray_icon(alert_status=None)
 
+        # Silent GitHub update check 5s after startup
+        self.root.after(5000, lambda: self.start_update_check(silent=True))
+
     def add_log(self, msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
         self.logs.append((ts, msg))
@@ -2078,13 +2256,14 @@ class GuardApp:
         int_str = "F2/F3攔截:ON" if self.enable_intercept else "F2/F3攔截:OFF"
         return f"{acc_str} · {int_str}（點擊系統匣圖示可開啟面板）"
 
-    def _get_tray_state(self) -> Dict[str, bool]:
+    def _get_tray_state(self) -> Dict[str, Any]:
         with self._state_lock:
             return {
                 "check_accession": self.check_accession,
                 "enable_intercept": self.enable_intercept,
                 "beep": self.beep,
                 "dark_theme": (self.theme_mode == "dark"),
+                "update_version": self.available_update.get("latest_version") if self.available_update else None,
             }
 
     def _save_current_settings(self) -> None:
@@ -2134,9 +2313,148 @@ class GuardApp:
         st, hl, dt = self._hud_state
         self._apply_theme(st, hl, dt)
 
-    def manual_recheck_notice(self) -> None:
-        self.add_log("手動觸發狀態重新檢查")
-        self._show_toast("WAITING", "已重新檢查 PACS 與 RIS 連線", self._mode_summary(), seconds=1.8)
+    def _refresh_update_button(self, label: str, variant: Optional[str] = None) -> None:
+        t = RS_THEMES.get(self.theme_mode, RS_THEMES["light"])
+        self.panel.btn_update.set_text(label, variant=variant)
+        self.panel.btn_update.apply_theme(t, t["surface_subtle"])
+
+    def on_update_button_click(self) -> None:
+        if self._update_busy:
+            return
+        if self.available_update and self.available_update.get("download_url"):
+            self._prompt_and_install_update(self.available_update)
+            return
+        self.start_update_check(silent=False)
+
+    def start_update_check(self, silent: bool = False) -> None:
+        if self._update_busy:
+            return
+        self._update_busy = True
+        if not silent:
+            self._refresh_update_button("檢查中...", variant="secondary")
+
+        def worker() -> None:
+            res = check_for_update(current_version=APP_VERSION)
+            self._update_queue.put(("check_done", (res, silent)))
+
+        threading.Thread(target=worker, daemon=True, name="UpdateCheck").start()
+
+    def _prompt_and_install_update(self, info: Dict[str, Any]) -> None:
+        from tkinter import messagebox
+
+        latest = info.get("latest_version") or ""
+        dl_url = info.get("download_url") or ""
+        asset_name = info.get("asset_name") or "PacsRisGuard-Setup.exe"
+        sha256 = info.get("sha256") or ""
+        if not dl_url:
+            messagebox.showinfo(
+                "GitHub 更新",
+                f"偵測到新版本 {latest}，但此 Release 尚未附帶安裝檔。\n\n請前往 GitHub 下載：\n{info.get('release_url')}",
+                parent=self.panel.win if self.panel.is_visible() else self.root,
+            )
+            return
+
+        size_mb = (info.get("asset_size") or 0) / (1024 * 1024)
+        size_note = f"（約 {size_mb:.1f} MB）" if size_mb > 0 else ""
+        parent = self.panel.win if self.panel.is_visible() else self.root
+        if not messagebox.askyesno(
+            "發現新版本",
+            f"目前已安裝 {APP_VERSION}，GitHub 上有最新版 {latest}{size_note}。\n\n要立即從 GitHub 下載、驗證 SHA-256 並自動升級嗎？",
+            parent=parent,
+        ):
+            return
+
+        self._update_busy = True
+        self._refresh_update_button("下載中 0%", variant="secondary")
+        self.add_log(f"正在從 GitHub 下載更新 {latest}...")
+
+        def dl_worker() -> None:
+            try:
+                def on_prog(done: int, total: int) -> None:
+                    if total > 0:
+                        pct = int(done * 100 / total)
+                        self._update_queue.put(("dl_progress", pct))
+
+                path = download_and_verify_update(
+                    dl_url,
+                    asset_name=asset_name,
+                    expected_sha256=sha256,
+                    progress_cb=on_prog,
+                )
+                self._update_queue.put(("dl_done", (True, path)))
+            except Exception as exc:
+                self._update_queue.put(("dl_done", (False, str(exc))))
+
+        threading.Thread(target=dl_worker, daemon=True, name="UpdateDownload").start()
+
+    def _process_update_events(self) -> None:
+        from tkinter import messagebox
+
+        while not self._update_queue.empty():
+            kind, payload = self._update_queue.get_nowait()
+            if kind == "check_done":
+                self._update_busy = False
+                res, silent = payload
+                if not res.get("ok"):
+                    self._refresh_update_button("檢查更新", variant="secondary")
+                    if not silent:
+                        err = res.get("error") or "無法連線至 GitHub"
+                        self.add_log(f"檢查更新失敗：{err}")
+                        messagebox.showwarning(
+                            "檢查更新失敗",
+                            f"無法連線至 GitHub 檢查最新版本：\n{err}",
+                            parent=self.panel.win if self.panel.is_visible() else self.root,
+                        )
+                    continue
+
+                if res.get("has_update"):
+                    self.available_update = res
+                    latest = res.get("latest_version") or ""
+                    self._refresh_update_button(f"更新至 {latest}", variant="primary")
+                    self.add_log(f"發現新版本 {latest}（目前 {APP_VERSION}）")
+                    if silent:
+                        self._show_toast(
+                            "MATCH",
+                            f"發現新版本 {latest}",
+                            "點擊系統匣圖示開啟控制面板即可一鍵更新",
+                            seconds=3.5,
+                        )
+                    else:
+                        self._prompt_and_install_update(res)
+                else:
+                    self.available_update = None
+                    self._refresh_update_button("檢查更新", variant="secondary")
+                    if not silent:
+                        self.add_log(f"已是最新版本 ({APP_VERSION})")
+                        self._show_toast("MATCH", f"目前已是最新版本 ({APP_VERSION})", "與 GitHub Release 一致", seconds=2.0)
+            elif kind == "dl_progress":
+                self._refresh_update_button(f"下載中 {int(payload)}%", variant="secondary")
+            elif kind == "dl_done":
+                self._update_busy = False
+                ok, val = payload
+                if ok:
+                    self.add_log("更新檔下載並通過 SHA-256 驗證，啟動升級程式...")
+                    launched = launch_installer_upgrade(val)
+                    if launched:
+                        self.shutdown()
+                        return
+                    self._refresh_update_button("檢查更新", variant="secondary")
+                    messagebox.showwarning(
+                        "啟動更新失敗",
+                        f"無法自動執行安裝程式，請手動執行：\n{val}",
+                        parent=self.panel.win if self.panel.is_visible() else self.root,
+                    )
+                else:
+                    self._refresh_update_button(
+                        f"更新至 {self.available_update.get('latest_version')}" if self.available_update else "檢查更新",
+                        variant="primary" if self.available_update else "secondary",
+                    )
+                    self.add_log(f"下載更新失敗：{val}")
+                    messagebox.showerror(
+                        "下載更新失敗",
+                        f"從 GitHub 下載或驗證更新檔失敗：\n{val}",
+                        parent=self.panel.win if self.panel.is_visible() else self.root,
+                    )
 
     def _update_tray_icon(self, alert_status: Optional[str]) -> None:
         if not self.tray:
@@ -2177,6 +2495,12 @@ class GuardApp:
                 self.set_beep_enabled(not self.beep)
             elif cmd == "toggle_theme":
                 self.toggle_theme()
+            elif cmd == "check_update":
+                if self.available_update and self.available_update.get("download_url"):
+                    self._prompt_and_install_update(self.available_update)
+                else:
+                    self.panel.show()
+                    self.start_update_check(silent=False)
         return True
 
     def on_dismiss(self) -> None:
@@ -2318,6 +2642,7 @@ class GuardApp:
     def poll(self) -> None:
         if not self._process_tray_commands():
             return
+        self._process_update_events()
 
         pacs_sum, ris_state, ev = poll_once(
             self.pacs,
@@ -2584,8 +2909,14 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="檢查一次即結束（搭配 --cli）")
     parser.add_argument("--anonymize", action="store_true", help="CLI 模式隱藏病歷號")
     parser.add_argument("--state-file", default=None, help="指定 RIS bridge state 檔")
+    parser.add_argument("--check-update", action="store_true", help="檢查 GitHub Releases 是否有新版本並結束")
     parser.add_argument("--demo-screenshot", default=None, help="產生匿名 UI 預覽 PNG 並結束")
     args = parser.parse_args()
+
+    if args.check_update:
+        info = check_for_update(current_version=APP_VERSION)
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0 if info.get("ok") else 1
 
     check_accession = saved["check_accession"] if args.check_accession is None else args.check_accession
     enable_intercept = saved["enable_intercept"] if args.enable_intercept is None else args.enable_intercept
