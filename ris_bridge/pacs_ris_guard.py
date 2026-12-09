@@ -46,6 +46,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 from read_g3_ports import G3PacsSession, PortInfo  # noqa: E402
+from pacs_date_overlay import PacsDateOverlay  # noqa: E402
 from ris_client import RisBridgeClient, RisBridgeError  # noqa: E402
 
 APP_VERSION = "v3.1.0"
@@ -328,6 +329,8 @@ def load_settings(path: str = SETTINGS_FILE) -> Dict[str, Any]:
         "check_accession": True,
         "enable_intercept": True,
         "beep": True,
+        "show_study_dates": False,
+        "study_date_positions": {},
         "theme": "light",
     }
     if not os.path.isfile(path):
@@ -335,14 +338,30 @@ def load_settings(path: str = SETTINGS_FILE) -> Dict[str, Any]:
     try:
         with open(path, "r", encoding="utf-8") as f:
             raw = json.load(f)
-        for k in ("check_accession", "enable_intercept", "beep"):
+        for k in ("check_accession", "enable_intercept", "beep", "show_study_dates"):
             if k in raw and isinstance(raw[k], bool):
                 defaults[k] = raw[k]
         if raw.get("theme") in ("light", "dark"):
             defaults["theme"] = raw["theme"]
+        defaults["study_date_positions"] = _clean_date_positions(raw.get("study_date_positions"))
     except Exception:
         pass
     return defaults
+
+
+def _clean_date_positions(value: Any) -> Dict[str, Tuple[float, float]]:
+    """Keep {layout: (x, y)} entries whose coordinates are fractions of the pane."""
+    positions: Dict[str, Tuple[float, float]] = {}
+    if isinstance(value, dict):
+        for layout, point in value.items():
+            if (
+                isinstance(layout, str)
+                and isinstance(point, (list, tuple))
+                and len(point) == 2
+                and all(type(v) in (int, float) and 0 <= v <= 1 for v in point)
+            ):
+                positions[layout] = (float(point[0]), float(point[1]))
+    return positions
 
 
 def save_settings(settings: Dict[str, Any], path: str = SETTINGS_FILE) -> None:
@@ -354,6 +373,8 @@ def save_settings(settings: Dict[str, Any], path: str = SETTINGS_FILE) -> None:
             "check_accession": bool(settings.get("check_accession", True)),
             "enable_intercept": bool(settings.get("enable_intercept", True)),
             "beep": bool(settings.get("beep", True)),
+            "show_study_dates": bool(settings.get("show_study_dates", False)),
+            "study_date_positions": _clean_date_positions(settings.get("study_date_positions")),
             "theme": settings.get("theme") if settings.get("theme") in ("light", "dark") else "light",
         }
         with open(path, "w", encoding="utf-8") as f:
@@ -784,6 +805,7 @@ CMD_TOGGLE_INTERCEPT = 1002
 CMD_TOGGLE_BEEP = 1003
 CMD_TOGGLE_THEME = 1004
 CMD_CHECK_UPDATE = 1005
+CMD_TOGGLE_STUDY_DATES = 1006
 CMD_QUIT = 1009
 
 # Rad Soon color tokens for tray status dots
@@ -984,6 +1006,7 @@ class Win32TrayIcon:
             acc_flags = MF_STRING | (MF_CHECKED if st.get("check_accession") else 0)
             int_flags = MF_STRING | (MF_CHECKED if st.get("enable_intercept") else 0)
             beep_flags = MF_STRING | (MF_CHECKED if st.get("beep") else 0)
+            date_flags = MF_STRING | (MF_CHECKED if st.get("show_study_dates") else 0)
             dark_flags = MF_STRING | (MF_CHECKED if st.get("dark_theme") else 0)
 
             _user32.AppendMenuW(hmenu, MF_STRING, CMD_OPEN_PANEL, "開啟 PACS-RIS Guard 控制面板")
@@ -991,6 +1014,7 @@ class Win32TrayIcon:
             _user32.AppendMenuW(hmenu, acc_flags, CMD_TOGGLE_ACCESSION, "檢查單號比對 (防看成舊片)")
             _user32.AppendMenuW(hmenu, int_flags, CMD_TOGGLE_INTERCEPT, "存檔/發送攔截 (F2/F3)")
             _user32.AppendMenuW(hmenu, beep_flags, CMD_TOGGLE_BEEP, "警示音效")
+            _user32.AppendMenuW(hmenu, date_flags, CMD_TOGGLE_STUDY_DATES, "放大 PACS 檢查日期")
             _user32.AppendMenuW(hmenu, dark_flags, CMD_TOGGLE_THEME, "深色主題")
             _user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
             upd_ver = st.get("update_version")
@@ -1020,6 +1044,8 @@ class Win32TrayIcon:
                 self.command_queue.put("toggle_intercept")
             elif cmd == CMD_TOGGLE_BEEP:
                 self.command_queue.put("toggle_beep")
+            elif cmd == CMD_TOGGLE_STUDY_DATES:
+                self.command_queue.put("toggle_study_dates")
             elif cmd == CMD_TOGGLE_THEME:
                 self.command_queue.put("toggle_theme")
             elif cmd == CMD_CHECK_UPDATE:
@@ -1791,6 +1817,17 @@ class RadSoonControlPanel:
         )
         self.chk_beep.widget().pack(pady=(0, int(round(6 * s))))
 
+        self.chk_study_dates = RadChoiceRow(
+            self.body,
+            label="放大 PACS 檢查日期",
+            checked=self.app.show_study_dates,
+            on_toggle=self.app.set_study_dates_enabled,
+            width_px=428,
+            height_px=34,
+            scale=s,
+        )
+        self.chk_study_dates.widget().pack(pady=(0, int(round(6 * s))))
+
         self.chk_autostart = RadChoiceRow(
             self.body,
             label="Windows 開機自動啟動監控",
@@ -1893,6 +1930,7 @@ class RadSoonControlPanel:
         self.seg_mode.set_value("acc_on" if self.app.check_accession else "acc_off")
         self.chk_intercept.set_checked(self.app.enable_intercept)
         self.chk_beep.set_checked(self.app.beep)
+        self.chk_study_dates.set_checked(self.app.show_study_dates)
         self.chk_autostart.set_checked(get_autostart_enabled())
 
     def apply_theme(self) -> None:
@@ -1931,6 +1969,7 @@ class RadSoonControlPanel:
         self.lbl_sec_opts.config(bg=base, fg=t["text_secondary"])
         self.chk_intercept.apply_theme(t, base)
         self.chk_beep.apply_theme(t, base)
+        self.chk_study_dates.apply_theme(t, base)
         self.chk_autostart.apply_theme(t, base)
 
         self.sec_log_hdr.config(bg=base)
@@ -2153,6 +2192,8 @@ class GuardApp:
         show_when_ok: bool = False,
         show_panel: bool = False,
         enable_tray: bool = True,
+        show_study_dates: bool = False,
+        study_date_positions: Optional[Dict[str, Tuple[float, float]]] = None,
     ):
         import tkinter as tk
 
@@ -2166,6 +2207,9 @@ class GuardApp:
         self.check_accession = check_accession
         self.theme_mode = theme_mode if theme_mode in ("light", "dark") else "light"
         self.show_when_ok = show_when_ok
+        self.show_study_dates = show_study_dates
+        self.study_date_positions = dict(study_date_positions or {})
+        self._date_overlay: Optional[PacsDateOverlay] = None
         self.detector = TypingMismatchDetector()
         self.startup_until = time.monotonic() + 2.5
         self.toast_until = 0.0
@@ -2262,6 +2306,7 @@ class GuardApp:
                 "check_accession": self.check_accession,
                 "enable_intercept": self.enable_intercept,
                 "beep": self.beep,
+                "show_study_dates": self.show_study_dates,
                 "dark_theme": (self.theme_mode == "dark"),
                 "update_version": self.available_update.get("latest_version") if self.available_update else None,
             }
@@ -2272,6 +2317,8 @@ class GuardApp:
                 "check_accession": self.check_accession,
                 "enable_intercept": self.enable_intercept,
                 "beep": self.beep,
+                "show_study_dates": self.show_study_dates,
+                "study_date_positions": dict(self.study_date_positions),
                 "theme": self.theme_mode,
             }
         save_settings(payload)
@@ -2302,6 +2349,19 @@ class GuardApp:
         msg = "警示音效：已開啟" if enabled else "警示音效：已關閉"
         self.add_log(msg)
         self._show_toast("WAITING", msg, self._mode_summary())
+        self._save_current_settings()
+        self.panel.refresh_controls()
+
+    def set_study_dates_enabled(self, enabled: bool) -> None:
+        if enabled == self.show_study_dates:
+            return
+        with self._state_lock:
+            self.show_study_dates = enabled
+        if enabled:
+            self._open_date_overlay()
+        else:
+            self._close_date_overlay()
+        self.add_log("PACS 檢查日期疊圖已開啟" if enabled else "PACS 檢查日期疊圖已關閉")
         self._save_current_settings()
         self.panel.refresh_controls()
 
@@ -2493,8 +2553,12 @@ class GuardApp:
                 self.set_intercept_enabled(not self.enable_intercept)
             elif cmd == "toggle_beep":
                 self.set_beep_enabled(not self.beep)
+            elif cmd == "toggle_study_dates":
+                self.set_study_dates_enabled(not self.show_study_dates)
             elif cmd == "toggle_theme":
                 self.toggle_theme()
+            elif cmd == "save_settings":
+                self._save_current_settings()
             elif cmd == "check_update":
                 if self.available_update and self.available_update.get("download_url"):
                     self._prompt_and_install_update(self.available_update)
@@ -2509,7 +2573,24 @@ class GuardApp:
         self.toast_until = 0.0
         self._set_visible(False)
 
+    def _open_date_overlay(self) -> None:
+        with self._state_lock:
+            positions = dict(self.study_date_positions)
+        self._date_overlay = PacsDateOverlay(positions, self._on_study_dates_moved)
+
+    def _on_study_dates_moved(self, positions: Dict[str, Tuple[float, float]]) -> None:
+        """Runs on the overlay thread when a drag ends; saving happens on the Tk thread."""
+        with self._state_lock:
+            self.study_date_positions = dict(positions)
+        self._tray_queue.put("save_settings")
+
+    def _close_date_overlay(self) -> None:
+        if self._date_overlay:
+            self._date_overlay.close()
+            self._date_overlay = None
+
     def shutdown(self) -> None:
+        self._close_date_overlay()
         if self.tray:
             try:
                 self.tray.stop()
@@ -2811,9 +2892,12 @@ class GuardApp:
 
     def run(self) -> int:
         try:
+            if self.show_study_dates:
+                self._open_date_overlay()
             self.root.after(50, self.poll)
             self.root.mainloop()
         finally:
+            self._close_date_overlay()
             if self.tray:
                 self.tray.stop()
         return 0
@@ -2870,7 +2954,7 @@ def run_cli(
         time.sleep(max(0.1, interval))
 
 
-def main() -> int:
+def main(*, show_panel_by_default: bool = False) -> int:
     saved = load_settings()
     parser = argparse.ArgumentParser(
         description="INFINITT PACS <-> Java 1.4.2 RIS 智慧防呆（Rad Soon 設計系統＋系統匣控制）"
@@ -2903,7 +2987,8 @@ def main() -> int:
         action="store_true",
         help="即使未觸發警示也維持顯示狀態列（預設隱藏）",
     )
-    parser.add_argument("--show-panel", action="store_true", help="啟動時開啟主控制面板")
+    parser.add_argument("--show-panel", action="store_true", default=show_panel_by_default, help="啟動時開啟主控制面板")
+    parser.add_argument("--show-study-dates", action="store_true", default=None, help="啟動時放大 PACS 檢查日期")
     parser.add_argument("--no-tray", action="store_true", help="停用右下角系統匣圖示")
     parser.add_argument("--cli", action="store_true", help="使用文字模式而非浮動視窗")
     parser.add_argument("--once", action="store_true", help="檢查一次即結束（搭配 --cli）")
@@ -2961,6 +3046,8 @@ def main() -> int:
                 show_when_ok=args.show_when_ok,
                 show_panel=args.show_panel,
                 enable_tray=not args.no_tray,
+                show_study_dates=saved["show_study_dates"] if args.show_study_dates is None else args.show_study_dates,
+                study_date_positions=saved["study_date_positions"],
             )
             return app.run()
         except KeyboardInterrupt:

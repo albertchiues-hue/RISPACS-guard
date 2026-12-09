@@ -32,7 +32,7 @@ import os
 import struct
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 
@@ -50,7 +50,9 @@ OFF_VM_FU_ARRAY = 0xD0                 # CArray<CVFunctionUnit*>
 OFF_VM_VISIBLE = 0x10C                 # int (1 = visible on screen, 0 = hidden)
 
 OFF_VMI_ARRAY_DATA = 0x08              # CVVirtualMonitorInfo +0x04 CArray m_pData -> _VIRTUAL_MONITOR_INFO[0]
+OFF_PANE_WND = 0x4C                    # CVWnd* with this pane's native window
 OFF_PANE_RECT = 0x5C                   # RECT {left, top, right, bottom}
+OFF_WND_HWND = 0x20                    # CVWnd / MFC CWnd::m_hWnd (32-bit)
 
 OFF_DU_STUDY = 0x30                    # CVDataStudyInfo*
 OFF_DU_SERIES = 0x34                   # CVDataSeriesInfo*
@@ -188,6 +190,13 @@ class PortInfo:
     study_date: str = ""
     study_description: str = ""
     patient_sex: str = ""
+
+
+@dataclass(frozen=True)
+class StudyDatePane:
+    hwnd: int
+    study_date: str
+    study_uid: str = field(repr=False)
 
 
 # ---------------------------------------------------------------------------
@@ -629,6 +638,33 @@ class G3PacsSession:
                 self.g3viewer_base,
                 include_patient_info=include_patient_info,
             )
+
+    def read_study_date_panes(self) -> Tuple[StudyDatePane, ...]:
+        """Read only the layout and study fields needed by the date overlay."""
+        if not self._ensure_connected():
+            return ()
+        assert self._reader is not None and self.g3viewer_base is not None
+        mem = self._reader
+        layout = self.g3viewer_base + RVA_LAYOUT_MANAGER
+        panes = []
+        for vm in mem.read_mfc_clist_ptrs(layout + OFF_LM_VM_LIST):
+            unit = mem.read_u32(vm + OFF_VM_DATA_UNIT)
+            study = mem.read_u32(unit + OFF_DU_STUDY) if unit else 0
+            series = mem.read_u32(unit + OFF_DU_SERIES) if unit else 0
+            study_uid = mem.read_cstring_w(study + OFF_STUDY_UID) if study else ""
+            date = ""
+            if study_uid and series and study_uid == mem.read_cstring_w(series + OFF_SER_STUDY_UID):
+                if mem.read_i32(series + OFF_SER_INST_ARRAY + 8) > 0:
+                    date = mem.read_cstring_w(study + OFF_STUDY_DATE)
+            for pane in mem.read_mfc_carray_ptrs(vm + OFF_VM_PANE_ARRAY, max_items=128):
+                if mem.read_rtti_name(pane) != ".?AVCVWindowPane@@":
+                    continue
+                wnd = mem.read_u32(pane + OFF_PANE_WND)
+                if wnd and mem.read_rtti_name(wnd) == ".?AVCVWnd@@":
+                    hwnd = mem.read_u32(wnd + OFF_WND_HWND)
+                    if hwnd:
+                        panes.append(StudyDatePane(hwnd, date, study_uid))
+        return tuple(panes)
 
     def get_active_patient_summary(self) -> dict:
         ports = self.read_ports(include_patient_info=True)
