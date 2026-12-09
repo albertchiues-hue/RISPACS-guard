@@ -678,7 +678,7 @@ namespace RadSoonInstaller
                     if (rk != null)
                     {
                         rk.SetValue("DisplayName", "Rad Soon PACS-RIS Guard");
-                        rk.SetValue("DisplayVersion", "3.1.0");
+                        rk.SetValue("DisplayVersion", "3.2.0");
                         rk.SetValue("Publisher", "Rad Soon");
                         rk.SetValue("InstallLocation", opts.InstallDir);
                         rk.SetValue("JrePath", opts.JrePath ?? "");
@@ -1060,7 +1060,7 @@ namespace RadSoonInstaller
 
             Label lblSub = new Label
             {
-                Text = "INFINITT G3 PACS × Java 1.4.2 RIS 智慧防呆  ·  v3.1.0",
+                Text = "INFINITT G3 PACS × Java 1.4.2 RIS 智慧防呆  ·  v3.2.0",
                 Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular),
                 ForeColor = Tokens.TextTertiary,
                 AutoSize = true,

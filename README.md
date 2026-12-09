@@ -2,7 +2,7 @@
   <img src="ris_bridge/assets/icon128.png" width="84" alt="PACS-RIS Guard Logo" />
 </p>
 
-# PACS-RIS Guard (`v3.1.0`)
+# PACS-RIS Guard (`v3.2.0`)
 
 **INFINITT G3 PACS × Java 1.4.2 RIS 智慧防呆與防錯報守護工具**  
 Smart patient & accession-number mismatch guard for **INFINITT G3 PACS (`3.0.11.5`)** and legacy **Java 1.4.2 (`j2re1.4.2_19`) Swing RIS**.

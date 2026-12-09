@@ -49,7 +49,7 @@ from read_g3_ports import G3PacsSession, PortInfo  # noqa: E402
 from pacs_date_overlay import PacsDateOverlay  # noqa: E402
 from ris_client import RisBridgeClient, RisBridgeError  # noqa: E402
 
-APP_VERSION = "v3.1.0"
+APP_VERSION = "v3.2.0"
 APP_TITLE = "PACS-RIS Guard"
 GITHUB_REPO = "albertchiues-hue/RISPACS-guard"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
