@@ -717,6 +717,10 @@ if sys.platform == "win32":
 
     _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    _kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel32.CreateMutexW.restype = wintypes.HANDLE
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
 
     _user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
     _user32.RegisterClassExW.restype = wintypes.ATOM
@@ -765,6 +769,11 @@ if sys.platform == "win32":
     _user32.CreateIconIndirect.restype = wintypes.HICON
     _user32.DestroyIcon.argtypes = [wintypes.HICON]
     _user32.DestroyIcon.restype = wintypes.BOOL
+    if hasattr(_user32, "ChangeWindowMessageFilterEx"):
+        _user32.ChangeWindowMessageFilterEx.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.DWORD, wintypes.LPVOID
+        ]
+        _user32.ChangeWindowMessageFilterEx.restype = wintypes.BOOL
 
     _gdi32.CreateBitmap.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
     _gdi32.CreateBitmap.restype = wintypes.HBITMAP
@@ -781,7 +790,12 @@ WM_DESTROY = 0x0002
 WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 20
 WM_GUARD_QUIT = WM_USER + 21
+WM_GUARD_ACTIVATE = WM_USER + 22
+MSGFLT_ALLOW = 1
+ERROR_ACCESS_DENIED = 5
+ERROR_ALREADY_EXISTS = 183
 TRAY_WINDOW_TITLE = "InfinittPacsRisGuard_Singleton"
+SINGLE_INSTANCE_MUTEX_NAME = r"Local\RadSoon_PacsRisGuard_SingleInstance"
 WM_LBUTTONUP = 0x0202
 WM_RBUTTONUP = 0x0205
 
@@ -939,6 +953,9 @@ class Win32TrayIcon:
             if msg == WM_GUARD_QUIT:
                 self.command_queue.put("quit")
                 return 0
+            if msg == WM_GUARD_ACTIVATE:
+                self.command_queue.put("activate_existing")
+                return 0
             if msg == WM_CLOSE:
                 _user32.DestroyWindow(hwnd)
                 return 0
@@ -965,6 +982,12 @@ class Win32TrayIcon:
             _user32.UnregisterClassW(self._cls_name, hinst)
             self._ready.set()
             return
+
+        try:
+            if hasattr(_user32, "ChangeWindowMessageFilterEx"):
+                _user32.ChangeWindowMessageFilterEx(hwnd, WM_GUARD_ACTIVATE, MSGFLT_ALLOW, None)
+        except Exception:
+            pass
 
         with self._lock:
             self._hwnd = hwnd
@@ -1054,6 +1077,120 @@ class Win32TrayIcon:
                 self.command_queue.put("quit")
         finally:
             _user32.DestroyMenu(hmenu)
+
+
+class SingleInstanceGuard:
+    """Windows named mutex guard preventing duplicate PACS-RIS Guard instances."""
+
+    def __init__(self, mutex_name: str = SINGLE_INSTANCE_MUTEX_NAME) -> None:
+        self.mutex_name = mutex_name
+        self._handle: Optional[int] = None
+        self.already_running: bool = False
+        self.last_error: int = 0
+
+    def acquire(self) -> bool:
+        if self._handle is not None:
+            return True
+        if sys.platform != "win32":
+            return True
+        handle = _kernel32.CreateMutexW(None, False, self.mutex_name)
+        err = ctypes.get_last_error()
+        self.last_error = err
+        if not handle:
+            if err == ERROR_ACCESS_DENIED:
+                self.already_running = True
+                return False
+            # Fail-open on unexpected OS error so clinical guard is not blocked.
+            self.already_running = False
+            return True
+        if err == ERROR_ALREADY_EXISTS:
+            try:
+                _kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+            self.already_running = True
+            return False
+        self._handle = int(handle)
+        self.already_running = False
+        return True
+
+    def release(self) -> None:
+        if self._handle is not None and sys.platform == "win32":
+            try:
+                _kernel32.CloseHandle(self._handle)
+            except Exception:
+                pass
+        self._handle = None
+
+    def __enter__(self) -> "SingleInstanceGuard":
+        self.acquire()
+        return self
+
+    def __exit__(self, _exc_type, _exc_val, _exc_tb) -> None:
+        self.release()
+
+
+def find_existing_gui_window() -> int:
+    """Return HWND of an existing PacsRisGuard tray message window, or 0."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        return int(_user32.FindWindowW(None, TRAY_WINDOW_TITLE) or 0)
+    except Exception:
+        return 0
+
+
+def activate_existing_gui_instance(legacy: bool = False) -> bool:
+    """Bring up the control panel of an already-running GUI PacsRisGuard instance."""
+    if sys.platform != "win32":
+        return False
+    hwnd = find_existing_gui_window()
+    if not hwnd:
+        return False
+    try:
+        if legacy:
+            return bool(_user32.PostMessageW(hwnd, WM_TRAYICON, 0, WM_LBUTTONUP))
+        return bool(_user32.PostMessageW(hwnd, WM_GUARD_ACTIVATE, 0, 0))
+    except Exception:
+        return False
+
+
+def acquire_gui_singleton(
+    replace: bool = False,
+    mutex_name: str = SINGLE_INSTANCE_MUTEX_NAME,
+    replace_timeout: float = 3.0,
+) -> Optional[SingleInstanceGuard]:
+    """Acquire exclusive GUI singleton lock, optionally replacing an older instance."""
+    guard = SingleInstanceGuard(mutex_name=mutex_name)
+    if not replace:
+        if not guard.acquire():
+            activate_existing_gui_instance(legacy=False)
+            return None
+        if find_existing_gui_window():
+            # Legacy pre-mutex instance running: yield lock and activate its panel.
+            guard.release()
+            activate_existing_gui_instance(legacy=True)
+            return None
+        return guard
+
+    acquired = guard.acquire()
+    legacy_hwnd = find_existing_gui_window()
+    if acquired and not legacy_hwnd:
+        return guard
+    if acquired:
+        guard.release()
+
+    close_existing_gui_instances()
+    deadline = time.monotonic() + max(0.0, replace_timeout)
+    while time.monotonic() < deadline:
+        if guard.acquire():
+            if not find_existing_gui_window():
+                return guard
+            guard.release()
+        time.sleep(0.05)
+
+    activate_existing_gui_instance(legacy=False)
+    return None
 
 
 def close_existing_gui_instances() -> None:
@@ -1914,8 +2051,16 @@ class RadSoonControlPanel:
         y = max(20, (sh - wh) // 2 - int(round(30 * self.scale)))
         self.win.geometry(f"+{x}+{y}")
         self.win.deiconify()
+        try:
+            self.win.attributes("-topmost", True)
+        except Exception:
+            pass
         self.win.lift()
         self.win.focus_force()
+        try:
+            self.win.after(50, lambda: self.win.attributes("-topmost", False))
+        except Exception:
+            pass
         self._visible = True
         self.refresh_controls()
 
@@ -2281,7 +2426,6 @@ class GuardApp:
             self.panel.show()
 
         if enable_tray and sys.platform == "win32":
-            close_existing_gui_instances()
             self.tray = Win32TrayIcon(self._get_tray_state, self._tray_queue)
             self.tray.start()
             self._update_tray_icon(alert_status=None)
@@ -2547,6 +2691,10 @@ class GuardApp:
                 return False
             if cmd == "open_panel":
                 self.panel.show()
+            elif cmd == "activate_existing":
+                self.add_log("偵測到重複啟動，已保留目前執行中的 Guard")
+                self.panel.show()
+                self._show_toast("MATCH", "PACS-RIS Guard 已在執行中", "已為您開啟目前執行中的控制面板", seconds=2.5)
             elif cmd == "toggle_accession":
                 self.set_check_accession(not self.check_accession)
             elif cmd == "toggle_intercept":
@@ -2954,7 +3102,7 @@ def run_cli(
         time.sleep(max(0.1, interval))
 
 
-def main(*, show_panel_by_default: bool = False) -> int:
+def main(argv: Optional[List[str]] = None, *, show_panel_by_default: bool = False) -> int:
     saved = load_settings()
     parser = argparse.ArgumentParser(
         description="INFINITT PACS <-> Java 1.4.2 RIS 智慧防呆（Rad Soon 設計系統＋系統匣控制）"
@@ -2994,24 +3142,61 @@ def main(*, show_panel_by_default: bool = False) -> int:
     parser.add_argument("--once", action="store_true", help="檢查一次即結束（搭配 --cli）")
     parser.add_argument("--anonymize", action="store_true", help="CLI 模式隱藏病歷號")
     parser.add_argument("--state-file", default=None, help="指定 RIS bridge state 檔")
+    parser.add_argument("--replace", action="store_true", help="若已有執行中的 PACS-RIS Guard，先關閉舊實例再啟動")
     parser.add_argument("--check-update", action="store_true", help="檢查 GitHub Releases 是否有新版本並結束")
     parser.add_argument("--demo-screenshot", default=None, help="產生匿名 UI 預覽 PNG 並結束")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.check_update:
         info = check_for_update(current_version=APP_VERSION)
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return 0 if info.get("ok") else 1
 
+    is_gui_mode = not (args.demo_screenshot or args.cli or args.once)
+    single_instance: Optional[SingleInstanceGuard] = None
+    if is_gui_mode:
+        single_instance = acquire_gui_singleton(replace=args.replace)
+        if single_instance is None:
+            if sys.stderr is not None:
+                try:
+                    print("PACS-RIS Guard 已在執行中，已略過重複啟動。", file=sys.stderr)
+                except Exception:
+                    pass
+            return 0
+
     check_accession = saved["check_accession"] if args.check_accession is None else args.check_accession
     enable_intercept = saved["enable_intercept"] if args.enable_intercept is None else args.enable_intercept
     beep = saved["beep"] if args.beep is None else args.beep
     theme_mode = saved.get("theme", "light")
 
-    ris = RisBridgeClient(state_file=args.state_file) if args.state_file else RisBridgeClient()
-    with G3PacsSession() as pacs:
-        try:
-            if args.demo_screenshot:
+    try:
+        ris = RisBridgeClient(state_file=args.state_file) if args.state_file else RisBridgeClient()
+        with G3PacsSession() as pacs:
+            try:
+                if args.demo_screenshot:
+                    app = GuardApp(
+                        pacs=pacs,
+                        ris=ris,
+                        interval=args.interval,
+                        beep=beep,
+                        enable_intercept=enable_intercept,
+                        check_accession=check_accession,
+                        theme_mode=theme_mode,
+                        show_when_ok=False,
+                        show_panel=False,
+                        enable_tray=False,
+                    )
+                    return app.render_demo_screenshots(args.demo_screenshot)
+                if args.cli or args.once:
+                    return run_cli(
+                        pacs,
+                        ris,
+                        interval=args.interval,
+                        once=args.once,
+                        anonymize=args.anonymize,
+                        enable_intercept=enable_intercept,
+                        check_accession=check_accession,
+                    )
                 app = GuardApp(
                     pacs=pacs,
                     ris=ris,
@@ -3020,38 +3205,18 @@ def main(*, show_panel_by_default: bool = False) -> int:
                     enable_intercept=enable_intercept,
                     check_accession=check_accession,
                     theme_mode=theme_mode,
-                    show_when_ok=False,
-                    show_panel=False,
-                    enable_tray=False,
+                    show_when_ok=args.show_when_ok,
+                    show_panel=args.show_panel,
+                    enable_tray=not args.no_tray,
+                    show_study_dates=saved["show_study_dates"] if args.show_study_dates is None else args.show_study_dates,
+                    study_date_positions=saved["study_date_positions"],
                 )
-                return app.render_demo_screenshots(args.demo_screenshot)
-            if args.cli or args.once:
-                return run_cli(
-                    pacs,
-                    ris,
-                    interval=args.interval,
-                    once=args.once,
-                    anonymize=args.anonymize,
-                    enable_intercept=enable_intercept,
-                    check_accession=check_accession,
-                )
-            app = GuardApp(
-                pacs=pacs,
-                ris=ris,
-                interval=args.interval,
-                beep=beep,
-                enable_intercept=enable_intercept,
-                check_accession=check_accession,
-                theme_mode=theme_mode,
-                show_when_ok=args.show_when_ok,
-                show_panel=args.show_panel,
-                enable_tray=not args.no_tray,
-                show_study_dates=saved["show_study_dates"] if args.show_study_dates is None else args.show_study_dates,
-                study_date_positions=saved["study_date_positions"],
-            )
-            return app.run()
-        except KeyboardInterrupt:
-            return 0
+                return app.run()
+            except KeyboardInterrupt:
+                return 0
+    finally:
+        if single_instance is not None:
+            single_instance.release()
 
 
 if __name__ == "__main__":
