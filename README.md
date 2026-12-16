@@ -2,12 +2,18 @@
   <img src="ris_bridge/assets/icon128.png" width="84" alt="PACS-RIS Guard Logo" />
 </p>
 
-# PACS-RIS Guard (`v3.3.0`)
+# PACS-RIS Guard (`v3.3.2`)
 
 **INFINITT G3 PACS × Java 1.4.2 RIS 智慧防呆與防錯報守護工具**  
 Smart patient & accession-number mismatch guard for **INFINITT G3 PACS (`3.0.11.5`)** and legacy **Java 1.4.2 (`j2re1.4.2_19`) Swing RIS**.
 
 ---
+
+## 當 Guard 沒有回應時
+
+在 Windows 檔案總管的網址列輸入 `%LOCALAPPDATA%\RadSoon-PacsRisGuard\logs`。請記下發生時間，保留 `guard.log` 和同資料夾的 `guard.log.1` 到 `guard.log.4`（若有）。每個檔案約 1 MiB，重新啟動後會接續記錄。
+
+桌面版每分鐘記錄一次 `heartbeat`。主介面（`ui`）、系統匣（`tray`）或輪詢（`poll`）逾期 5 秒時，會記錄 `stalled` 和各 Python 執行緒的堆疊，恢復後記錄 `responsive`。若程式突然終止或整個 Python 執行環境凍結，可能只留下最後一次心跳。日誌只保存在本機，不記錄病人識別資料、報告、變數內容或原始例外訊息。
 
 ## 核心功能 Features
 

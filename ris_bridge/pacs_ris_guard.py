@@ -47,9 +47,10 @@ if SCRIPT_DIR not in sys.path:
 
 from read_g3_ports import G3PacsSession, PortInfo  # noqa: E402
 from pacs_date_overlay import PacsDateOverlay  # noqa: E402
-from ris_client import RisBridgeClient, RisBridgeError  # noqa: E402
+from guard_diagnostics import diagnostics  # noqa: E402
+from ris_client import RisBridgeClient  # noqa: E402
 
-APP_VERSION = "v3.3.0"
+APP_VERSION = "v3.3.2"
 APP_TITLE = "PACS-RIS Guard"
 GITHUB_REPO = "albertchiues-hue/RISPACS-guard"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -609,10 +610,11 @@ def poll_once(
             check_accession=check_accession,
             include_report=False,
         )
-    except RisBridgeError as exc:
-        ris_err = str(exc)
     except Exception as exc:
+        diagnostics.error("ris", exc)
         ris_err = str(exc)
+    else:
+        diagnostics.recovered("ris")
 
     ev = evaluate_match(pacs_sum, ris_state, ris_err)
     return pacs_sum, ris_state, ev
@@ -746,6 +748,8 @@ if sys.platform == "win32":
     _user32.DispatchMessageW.restype = LRESULT
     _user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     _user32.PostMessageW.restype = wintypes.BOOL
+    _user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+    _user32.SetTimer.restype = ctypes.c_size_t
     _user32.PostQuitMessage.argtypes = [ctypes.c_int]
     _user32.PostQuitMessage.restype = None
     _user32.CreatePopupMenu.argtypes = []
@@ -784,6 +788,7 @@ if sys.platform == "win32":
     _shell32.Shell_NotifyIconW.restype = wintypes.BOOL
 
 
+WM_TIMER = 0x0113
 WM_NULL = 0x0000
 WM_CLOSE = 0x0010
 WM_DESTROY = 0x0002
@@ -943,6 +948,9 @@ class Win32TrayIcon:
             self._icons[key] = _create_circle_hicon(rgb)
 
         def wnd_proc(hwnd, msg, wparam, lparam):
+            if msg == WM_TIMER:
+                diagnostics.beat("tray")
+                return 0
             if msg == WM_TRAYICON:
                 ev = lparam & 0xFFFF
                 if ev == WM_LBUTTONUP:
@@ -951,6 +959,7 @@ class Win32TrayIcon:
                     self._show_popup_menu(hwnd)
                 return 0
             if msg == WM_GUARD_QUIT:
+                diagnostics.log.info("quit requested via window message")
                 self.command_queue.put("quit")
                 return 0
             if msg == WM_GUARD_ACTIVATE:
@@ -1002,6 +1011,10 @@ class Win32TrayIcon:
             _shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
             self._nid = nid
 
+        if _user32.SetTimer(hwnd, 1, 1000, None):
+            diagnostics.beat("tray")
+        else:
+            diagnostics.log.warning("tray timer unavailable")
         self._ready.set()
 
         msg = wintypes.MSG()
@@ -1074,6 +1087,7 @@ class Win32TrayIcon:
             elif cmd == CMD_CHECK_UPDATE:
                 self.command_queue.put("check_update")
             elif cmd == CMD_QUIT:
+                diagnostics.log.info("quit requested via tray")
                 self.command_queue.put("quit")
         finally:
             _user32.DestroyMenu(hmenu)
@@ -2324,10 +2338,27 @@ class RadSoonControlPanel:
         self._draw_logs(logs)
 
 
+def _poll_worker(ris, requests, results) -> None:
+    # Only this thread owns the cached PACS handle, even during shutdown.
+    with G3PacsSession() as pacs:
+        while True:
+            options = requests.get()
+            if options is None:
+                return
+            try:
+                result = poll_once(pacs, ris, *options)
+            except Exception as exc:
+                diagnostics.error("poll", exc)
+                # Report only the error type because messages can contain patient data.
+                results.put((options, None, type(exc).__name__))
+            else:
+                diagnostics.recovered("poll")
+                results.put((options, result, None))
+
+
 class GuardApp:
     def __init__(
         self,
-        pacs: G3PacsSession,
         ris: RisBridgeClient,
         interval: float = 0.3,
         beep: bool = True,
@@ -2344,7 +2375,11 @@ class GuardApp:
 
         enable_dpi_awareness()
         self.tk = tk
-        self.pacs = pacs
+        self._closing = False
+        self._requests = queue.Queue()
+        self._results = queue.Queue()
+        self._pending_since = None
+        self._poll_error = None
         self.ris = ris
         self.interval_ms = max(100, int(interval * 1000))
         self.beep = beep
@@ -2374,6 +2409,7 @@ class GuardApp:
         self._update_busy = False
 
         self.root = tk.Tk()
+        self.root.report_callback_exception = lambda kind, exc, tb: diagnostics.error("tk", exc)
         self.root.title("PACS-RIS Guard HUD")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
@@ -2427,7 +2463,8 @@ class GuardApp:
 
         if enable_tray and sys.platform == "win32":
             self.tray = Win32TrayIcon(self._get_tray_state, self._tray_queue)
-            self.tray.start()
+            if not self.tray.start():
+                diagnostics.log.error("tray startup failed")
             self._update_tray_icon(alert_status=None)
 
         # Silent GitHub update check 5s after startup
@@ -2663,7 +2700,10 @@ class GuardApp:
     def _update_tray_icon(self, alert_status: Optional[str]) -> None:
         if not self.tray:
             return
-        if alert_status in PATIENT_MISMATCH_STATUSES:
+        if self._poll_error:
+            color = "amber"
+            st_text = "監控異常，請手動核對"
+        elif alert_status in PATIENT_MISMATCH_STATUSES:
             color = "red"
             st_text = "警示：病人不一致！"
         elif alert_status == "ACCESSION_DIFF":
@@ -2738,7 +2778,15 @@ class GuardApp:
             self._date_overlay = None
 
     def shutdown(self) -> None:
-        self._close_date_overlay()
+        if self._closing:
+            return
+        diagnostics.log.info("shutdown requested")
+        self._closing = True
+        self._requests.put(None)
+        try:
+            self._close_date_overlay()
+        except Exception:
+            pass
         if self.tray:
             try:
                 self.tray.stop()
@@ -2868,17 +2916,73 @@ class GuardApp:
         except Exception:
             pass
 
-    def poll(self) -> None:
-        if not self._process_tray_commands():
-            return
-        self._process_update_events()
+    def _service_tray(self) -> None:
+        diagnostics.beat("ui")
+        try:
+            if self._process_tray_commands():
+                self._process_update_events()
+        except Exception as exc:
+            diagnostics.error("ui", exc)
+            self.add_log(f"介面操作失敗（{type(exc).__name__}）")
+        finally:
+            if not self._closing:
+                self.root.after(50, self._service_tray)
 
-        pacs_sum, ris_state, ev = poll_once(
-            self.pacs,
-            self.ris,
-            enable_intercept=self.enable_intercept,
-            check_accession=self.check_accession,
-        )
+    def _report_poll_error(self, reason: str) -> None:
+        if self._poll_error == reason:
+            return
+        diagnostics.log.warning("monitor unavailable reason=%s", reason)
+        self._poll_error = reason
+        self.add_log(f"監控異常（{reason}）")
+        self._update_tray_icon(None)
+        self._apply_theme("WAITING", "監控異常，請手動核對", f"{reason}，等待恢復中")
+        self._set_visible(True)
+
+    def poll(self) -> None:
+        if self._closing:
+            return
+        delay = self.interval_ms
+        try:
+            options = (self.enable_intercept, self.check_accession)
+            if self._pending_since is None:
+                diagnostics.beat("poll")
+                self._requests.put(options)
+                self._pending_since = time.monotonic()
+            try:
+                previous, result, error = self._results.get_nowait()
+            except queue.Empty:
+                delay = 25
+                if time.monotonic() - self._pending_since >= 5:
+                    self._report_poll_error("讀取逾時")
+                return
+            elapsed = time.monotonic() - self._pending_since
+            self._pending_since = None
+            if previous != options or elapsed >= 5:
+                # Request fresh data after a settings change or a stalled read.
+                delay = 0
+                if elapsed >= 5:
+                    self._report_poll_error("讀取逾時")
+                return
+            if error:
+                self._report_poll_error(error)
+                return
+            recovering = self._poll_error
+            self._poll_error = None
+            self._render_poll(*result)
+            diagnostics.recovered("render")
+            if recovering:
+                diagnostics.log.info("monitor recovered")
+                self.add_log("監控已恢復")
+        except Exception as exc:
+            diagnostics.error("render", exc)
+            self._report_poll_error(type(exc).__name__)
+        finally:
+            if not self._closing:
+                if self._pending_since is None:
+                    diagnostics.beat("poll", delay / 1000)
+                self.root.after(delay, self.poll)
+
+    def _render_poll(self, pacs_sum, ris_state, ev) -> None:
         st = ev["status"]
 
         edit_count = int((ris_state or {}).get("reportEditCount", 0) or 0)
@@ -2966,8 +3070,6 @@ class GuardApp:
                 alert_active=bool(det["alert_active"]),
             )
 
-        self.root.after(self.interval_ms, self.poll)
-
     def render_demo_screenshots(self, out_dir: str) -> int:
         """Render anonymized Rad Soon previews (Light/Dark MainWindow + Danger/Warning HUDs)."""
         os.makedirs(out_dir, exist_ok=True)
@@ -3042,12 +3144,15 @@ class GuardApp:
         try:
             if self.show_study_dates:
                 self._open_date_overlay()
+            threading.Thread(
+                target=_poll_worker, args=(self.ris, self._requests, self._results),
+                name="GuardPoll", daemon=True,
+            ).start()
+            self.root.after(50, self._service_tray)
             self.root.after(50, self.poll)
             self.root.mainloop()
         finally:
-            self._close_date_overlay()
-            if self.tray:
-                self.tray.stop()
+            self.shutdown()
         return 0
 
 
@@ -3170,24 +3275,27 @@ def main(argv: Optional[List[str]] = None, *, show_panel_by_default: bool = Fals
     theme_mode = saved.get("theme", "light")
 
     try:
+        logging_ready = False
+        if is_gui_mode:
+            base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+            logging_ready = diagnostics.start(os.path.join(base, "RadSoon-PacsRisGuard", "logs"), APP_VERSION)
         ris = RisBridgeClient(state_file=args.state_file) if args.state_file else RisBridgeClient()
-        with G3PacsSession() as pacs:
-            try:
-                if args.demo_screenshot:
-                    app = GuardApp(
-                        pacs=pacs,
-                        ris=ris,
-                        interval=args.interval,
-                        beep=beep,
-                        enable_intercept=enable_intercept,
-                        check_accession=check_accession,
-                        theme_mode=theme_mode,
-                        show_when_ok=False,
-                        show_panel=False,
-                        enable_tray=False,
-                    )
-                    return app.render_demo_screenshots(args.demo_screenshot)
-                if args.cli or args.once:
+        try:
+            if args.demo_screenshot:
+                app = GuardApp(
+                    ris=ris,
+                    interval=args.interval,
+                    beep=beep,
+                    enable_intercept=enable_intercept,
+                    check_accession=check_accession,
+                    theme_mode=theme_mode,
+                    show_when_ok=False,
+                    show_panel=False,
+                    enable_tray=False,
+                )
+                return app.render_demo_screenshots(args.demo_screenshot)
+            if args.cli or args.once:
+                with G3PacsSession() as pacs:
                     return run_cli(
                         pacs,
                         ris,
@@ -3197,25 +3305,30 @@ def main(argv: Optional[List[str]] = None, *, show_panel_by_default: bool = Fals
                         enable_intercept=enable_intercept,
                         check_accession=check_accession,
                     )
-                app = GuardApp(
-                    pacs=pacs,
-                    ris=ris,
-                    interval=args.interval,
-                    beep=beep,
-                    enable_intercept=enable_intercept,
-                    check_accession=check_accession,
-                    theme_mode=theme_mode,
-                    show_when_ok=args.show_when_ok,
-                    show_panel=args.show_panel,
-                    enable_tray=not args.no_tray,
-                    show_study_dates=saved["show_study_dates"] if args.show_study_dates is None else args.show_study_dates,
-                    study_date_positions=saved["study_date_positions"],
-                )
-                return app.run()
-            except KeyboardInterrupt:
-                return 0
+            app = GuardApp(
+                ris=ris,
+                interval=args.interval,
+                beep=beep,
+                enable_intercept=enable_intercept,
+                check_accession=check_accession,
+                theme_mode=theme_mode,
+                show_when_ok=args.show_when_ok,
+                show_panel=args.show_panel,
+                enable_tray=not args.no_tray,
+                show_study_dates=saved["show_study_dates"] if args.show_study_dates is None else args.show_study_dates,
+                study_date_positions=saved["study_date_positions"],
+            )
+            if not logging_ready:
+                app.add_log("無法寫入診斷日誌，請檢查資料夾權限")
+            return app.run()
+        except KeyboardInterrupt:
+            return 0
+    except Exception as exc:
+        diagnostics.error("main", exc)
+        raise
     finally:
         if single_instance is not None:
+            diagnostics.close()
             single_instance.release()
 
 

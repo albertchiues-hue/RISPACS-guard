@@ -15,6 +15,7 @@ import re
 import threading
 from typing import Callable
 
+from guard_diagnostics import diagnostics
 from read_g3_ports import G3PacsSession, StudyDatePane
 
 
@@ -513,8 +514,11 @@ class PacsDateOverlay:
                         if pacs.pid and panes and snapshot == last:
                             found = list(_located_panes(panes, pacs.pid))
                         last = snapshot
-                    except (RuntimeError, OSError):
+                    except (RuntimeError, OSError) as exc:
+                        diagnostics.error("overlay", exc)
                         last = None
+                    else:
+                        diagnostics.recovered("overlay")
                     labels.sync(found)
                     # Wake early for mouse input so dragging stays smooth.
                     _msg_wait(0, None, False, 150 if pacs.pid else 500, QS_ALLINPUT)
